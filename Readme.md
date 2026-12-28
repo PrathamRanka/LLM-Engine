@@ -128,3 +128,10 @@ Load a model by passing its GGUF file path:
 - Keep `.venv`, build artifacts and model weights out of Git.
 - Use Prettier for Markdown and configuration formatting.
 - Use clang-format for C++ formatting.
+
+
+##byte formula general ->  row major(r*row_length + c) * 4
+
+column manjor -> c*3 + r
+
+c,c++,gguf uses row major
