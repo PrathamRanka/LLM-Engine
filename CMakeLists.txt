@@ -1,10 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
 project(cpuinfer LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20) // set cpp to 20
+set(CMAKE_CXX_STANDARD 20) # set cpp to 20
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON) // no compiler speciifc 
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON) # no compiler speciifc 
 
 include(cmake/Dependencies.cmake)
 
