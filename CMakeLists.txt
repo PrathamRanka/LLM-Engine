@@ -12,10 +12,10 @@ add_library(cpuinfer_core STATIC
     src/gguf.cpp
 )
 target_include_directories(cpuinfer_core PUBLIC include)
-target_link_libraries(cpuinfer_core PRIVATE ggml-base llama)
+target_link_libraries(cpuinfer_core PRIVATE ggml-base llama) # it links library 
 
 add_executable(cpuinfer src/main.cpp)
-target_link_libraries(cpuinfer PRIVATE cpuinfer_core CLI11::CLI11 llama)
+target_link_libraries(cpuinfer PRIVATE cpuinfer_core)
 
 foreach(target cpuinfer_core cpuinfer)
     target_compile_options(${target} PRIVATE -O3 -Wall -Wextra -Wpedantic)
