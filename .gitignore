@@ -1,0 +1,7 @@
+.venv/
+build/
+cmake-build-*/
+models/hf/
+models/gguf/
+__pycache__/
+*.pyc
