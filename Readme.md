@@ -135,3 +135,10 @@ Load a model by passing its GGUF file path:
 column manjor -> c*3 + r
 
 c,c++,gguf uses row major
+
+tensorrs layout -> [1024, 151936]{
+    which means 151936 rows and 1024 words in each row
+}
+
+
+
