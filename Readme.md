@@ -193,3 +193,8 @@ Keep downloaded model weights and generated build files out of Git.
 
       GPT 2 brought - G with a dot for space and C with a dot for a newline they made a table for this 
       so it is basically a storage trick
+
+      before this BPE runs there is a pre tokenizer regerx by a pttern matching rule like dog. , dog, dog!, dog?
+      gpt-2 never mege kinds across kind of characters 
+
+      they use regular expression tokenizer.ggml.pre and we use one token per digit for consisten
