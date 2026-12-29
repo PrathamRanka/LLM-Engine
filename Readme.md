@@ -190,3 +190,6 @@ Keep downloaded model weights and generated build files out of Git.
 
 
       who decides the text -> it is done y byte pair encoding written in utf-8
+
+      GPT 2 brought - G with a dot for space and C with a dot for a newline they made a table for this 
+      so it is basically a storage trick
