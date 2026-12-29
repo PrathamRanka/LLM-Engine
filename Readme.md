@@ -1,144 +1,181 @@
-
 # LLM-Engine
 
-A CPU-based LLM inference engine built from scratch in C++.
+A C++20 project for building a CPU-based large language model (LLM) inference engine.
 
-## Architecture
+The project is currently in its model-file loading foundation. It can open a GGUF
+file, read its metadata, and locate tensor data. Tokenization, model execution,
+and text generation are not implemented yet.
+
+## Project status
+
+### Implemented
+
+- C++20 project setup with CMake.
+- Pinned third-party dependencies fetched through CMake FetchContent.
+- GGUF file opening and validation.
+- Read-only memory mapping of a GGUF file with POSIX `mmap`.
+- GGUF metadata parsing through the GGML/GGUF library.
+- Metadata accessors for strings, unsigned integers, and floating-point values.
+- Tensor lookup by name.
+- Tensor information access: dimensions, GGML type, data pointer, and byte size.
+- Bounds checking to ensure the final tensor data fits inside the mapped file.
+- RAII cleanup for the file mapping and GGUF metadata.
+
+### Not implemented yet
+
+- Hugging Face model loading.
+- GGUF conversion.
+- Tokenizer implementation.
+- Loading model weights into an execution-ready model structure.
+- CPU tensor operations and transformer layers.
+- KV cache and attention execution.
+- Sampling and token generation.
+- A functional command-line interface.
+- Automated unit and integration tests.
+
+## Repository structure
 
 ```text
 LLM-Engine/
-│
 ├── cmake/
-│
+│   ├── Dependencies.cmake
+│   └── llama-startup.patch
 ├── include/
 │   └── cpuinfer/
-│       ├── model.hpp
-│       ├── tokenizer.hpp
-│       └── inference.hpp
-│
+│       ├── gguf.hpp
+│       └── mapped_bytes.hpp
 ├── src/
-│   ├── models/
-│   │   ├── hf/                 # Original models downloaded from Hugging Face
-│   │   └── gguf/               # Converted GGUF models
-│   │
-│   ├── model.cpp
-│   ├── tokenizer.cpp
-│   └── inference.cpp
-│
-├── .venv/                      # Python virtual environment (not committed)
+│   ├── gguf.cpp
+│   └── main.cpp
+├── models/                 # Local model files; not committed
+├── build/                  # Generated build files; not committed
 ├── .gitignore
-└── CMakeLists.txt
+├── CMakeLists.txt
+└── Readme.md
 ```
 
-## Environment Setup
+## Architecture: current GGUF loading path
 
-### 1. Create Python Virtual Environment
-
-```powershell
-py -m venv .venv
+```text
+GGUF file on disk
+      |
+      v
+GgufFile::Open()
+      |
+      +--> Open and validate the file
+      |
+      +--> Map file into memory (mmap)
+      |
+      +--> Parse GGUF metadata (gguf_init_from_buffer)
+      |
+      +--> Validate the final tensor's file range
+      |
+      v
+GgufFile
+      |
+      +--> GetString() / GetUnsigned() / GetFloat()
+      |
+      +--> FindTensor() / RequireTensor()
+      |
+      v
+GgufTensorInfo
+      |
+      +--> Tensor dimensions
+      +--> GGML data type
+      +--> Pointer to tensor bytes
+      +--> Tensor size in bytes
 ```
 
-### 2. Activate Virtual Environment
+The GGUF library parses the binary file format. CPUInfer wraps that functionality
+and provides a smaller interface for the rest of the engine.
 
-```powershell
-.\.venv\Scripts\Activate.ps1
+The tensor data pointer refers to bytes in the memory-mapped file. The current
+reader does not copy tensor weights into a separate allocation and does not run
+inference.
+
+## Requirements
+
+The current GGUF reader uses POSIX APIs such as `mmap`, `fstat`, and
+`munmap`. Build this project in Linux or WSL2 with an Ubuntu distribution.
+
+Required tools:
+
+- C++20 compiler (GCC or Clang)
+- CMake 3.20 or newer
+- Ninja
+- Git
+
+On Ubuntu/WSL2, install the build tools with:
+
+```bash
+sudo apt update
+sudo apt install -y build-essential cmake ninja-build git
 ```
 
-### 3. Install Hugging Face Hub
+## Build
 
-```powershell
+Run these commands from the repository root inside WSL2/Linux:
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+CMake downloads the pinned third-party dependencies declared in
+`cmake/Dependencies.cmake`. The first configure/build therefore needs an
+internet connection.
+
+To start from a clean generated build directory:
+
+```bash
+rm -rf build
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+## Downloading a Hugging Face model
+
+The following commands download the original Hugging Face model files. They do
+not convert the model to GGUF, and the current C++ executable does not load these
+files yet.
+
+Create and activate a Python virtual environment if you want to use the Hugging
+Face CLI:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -U huggingface_hub
-```
-
-### 4. Download Hugging Face Model
-
-```powershell
 hf download Qwen/Qwen3-0.6B --local-dir models/hf/Qwen3-0.6B
 ```
 
-## Model Loading & Inference Pipeline
+Keep downloaded model weights and generated build files out of Git.
 
-```text
-Hugging Face Model
-       │
-       ▼
-   GGUF Conversion
-       │
-       ▼
-      GGUF
-       │
-       ▼
-      GGML
-       │
-       ├── Tensor Names
-       ├── Tensor Shapes
-       ├── Tensor Offsets
-       └── Tensor Data
-       │
-       ▼
-   CPUInfer Engine
-       │
-       ├── Model Loading
-       │
-       ├── Tokenizer
-       │      │
-       │      ▼
-       │   Input Text
-       │      │
-       │      ▼
-       │   Token IDs
-       │
-       └── Inference
-              │
-              ▼
-           Logits
-              │
-              ▼
-          Next Token
-              │
-              ▼
-         Generated Text
-```
+## Core components
 
-## CLI Usage
-
-Load a model by passing its GGUF file path:
-
-```powershell
-.\build\cpuinfer.exe --model models/gguf/Qwen3-0.6B.gguf
-```
-
-## Core Responsibilities
-
-| Component | Responsibility |
+| Component | Current responsibility |
 |---|---|
-| GGUF | Model metadata and tensor storage |
-| GGML | Tensor representation and computation primitives |
-| CPUInfer | Model loading and CPU inference |
-| Tokenizer | Converts input text into token IDs |
-| Inference Engine | Executes model operations and generates tokens |
-| CLI | Accepts model paths and runtime arguments |
+| GGUF | Binary model-file format containing metadata and tensor weights |
+| GGML/GGUF library | Parses GGUF metadata and exposes tensor descriptions |
+| `GgufFile` | Opens a GGUF file and provides metadata/tensor lookup methods |
+| `MappedBytes` | Owns the read-only memory mapping and unmaps it on destruction |
+| `GgufTensorInfo` | Describes a tensor's dimensions, type, data pointer, and size |
+| `main.cpp` | Entry point; currently a placeholder |
 
-## Development Guidelines
+## Development notes
 
-- Implement the inference engine in C++.
+- Keep the implementation in C++.
 - Use CMake as the build system.
-- Keep downloaded Hugging Face models separate from converted GGUF models.
-- Keep `.venv`, build artifacts and model weights out of Git.
-- Use Prettier for Markdown and configuration formatting.
-- Use clang-format for C++ formatting.
+- Use `clang-format` for C++ formatting.
+- Keep Hugging Face downloads, converted models, and build artifacts out of Git.
+- Do not describe a roadmap item as implemented until the code and tests support it.
 
+## Next steps
 
-##byte formula general ->  row major(r*row_length + c) * 4
-
-column manjor -> c*3 + r
-
-c,c++,gguf uses row major
-
-tensorrs layout -> [1024, 151936]{
-    which means 151936 rows and 1024 words in each row
-}
-
-
-
+1. Add tests for GGUF metadata and tensor lookup.
+2. Add a small model-inspection command to the CLI.
+3. Introduce a model configuration structure populated from GGUF metadata.
+4. Implement tokenizer loading and tokenization.
+5. Build CPU tensor operations and transformer execution.
+6. Add KV-cache management, sampling, and token generation.
