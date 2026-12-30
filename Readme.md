@@ -179,3 +179,22 @@ Keep downloaded model weights and generated build files out of Git.
 4. Implement tokenizer loading and tokenization.
 5. Build CPU tensor operations and transformer execution.
 6. Add KV-cache management, sampling, and token generation.
+
+
+
+#tokenizer
+      every alphabet is a new token -> rejected
+      every word is a token -> not sufficient as old word based system can reject old word and fit new words making our szie of data gb's
+
+      pieces of wrods -> common word it new token, rare words a few common pieces and small pieces can spill out any text
+
+
+      who decides the text -> it is done y byte pair encoding written in utf-8
+
+      GPT 2 brought - G with a dot for space and C with a dot for a newline they made a table for this 
+      so it is basically a storage trick
+
+      before this BPE runs there is a pre tokenizer regerx by a pttern matching rule like dog. , dog, dog!, dog?
+      gpt-2 never mege kinds across kind of characters 
+
+      they use regular expression tokenizer.ggml.pre and we use one token per digit for consisten
