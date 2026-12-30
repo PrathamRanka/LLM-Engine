@@ -46,6 +46,7 @@ public:
   GgufTensorInfo RequireTensor(const std::string &name) const;
 
 private:
+  friend class Tokenizer;
   struct FreeMetadata {
     void operator()(gguf_context *metadata) const noexcept;
   };
