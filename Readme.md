@@ -198,3 +198,16 @@ Keep downloaded model weights and generated build files out of Git.
       gpt-2 never mege kinds across kind of characters 
 
       they use regular expression tokenizer.ggml.pre and we use one token per digit for consisten
+
+
+#trasnformer 
+a map of full computation 
+the opertion tha t does work
+each peice of layer
+the code checked against wqwen
+
+RMS Norm - > every vector take to normal size  rescal to typial size is 1
+
+sotmax -> scores = weights 
+1) exp each score
+2) divide each by total
