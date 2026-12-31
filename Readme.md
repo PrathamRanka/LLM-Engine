@@ -200,14 +200,163 @@ Keep downloaded model weights and generated build files out of Git.
       they use regular expression tokenizer.ggml.pre and we use one token per digit for consisten
 
 
-#trasnformer 
-a map of full computation 
-the opertion tha t does work
-each peice of layer
-the code checked against wqwen
+## Transformer Architecture: Attention
 
-RMS Norm - > every vector take to normal size  rescal to typial size is 1
+The attention mechanism allows each token to look at previous tokens and decide which information is important for producing its representation.
 
-sotmax -> scores = weights 
-1) exp each score
-2) divide each by total
+The implementation follows the Qwen3-style attention architecture, using RMSNorm, Grouped Query Attention (GQA), QK-Norm, and Rotary Position Embeddings (RoPE).
+
+### Multi-Head Self-Attention (GQA)
+
+For an example token at position 4 (`"is"`), the attention computation works as follows:
+
+```text
+Residual stream: "is" → 1,024 dimensions
+             |
+             v
+          RMSNorm
+             |
+       +-----+-----+
+       |     |     |
+       Q     K     V
+    2,048  1,024 1,024
+       |     |     |
+    16 heads 8 heads 8 heads
+    × 128    × 128   × 128
+       |     |
+    QK-Norm  QK-Norm
+       |     |
+      RoPE   RoPE
+       |     |
+       +-----+-----+
+             |
+       Attention scores
+             |
+       Scaling + Mask
+             |
+          Softmax
+             |
+       Weighted sum of V
+             |
+       Concatenate heads
+             |
+       Output projection
+        2,048 → 1,024
+             |
+       Residual addition
+```
+
+### 1. Input Normalisation
+
+The input residual stream contains a 1,024-dimensional representation of the current token.
+
+RMSNorm normalises the vector before passing it to the attention projections.
+
+### 2. Query, Key and Value Projections
+
+The normalised input is projected into three separate representations:
+
+| Projection | Dimensions | Head configuration |
+|---|---:|---|
+| Query (Q) | 2,048 | 16 × 128 |
+| Key (K) | 1,024 | 8 × 128 |
+| Value (V) | 1,024 | 8 × 128 |
+
+This architecture uses Grouped Query Attention (GQA).
+
+There are 16 query heads but only 8 key/value heads. Each KV head is shared by two query heads.
+
+### 3. QK-Norm and RoPE
+
+Query and key vectors pass through QK-Norm to control their magnitude.
+
+RoPE (Rotary Position Embeddings) applies positional information to query and key vectors.
+
+The value vectors do not pass through either operation.
+
+### 4. Attention Score Calculation
+
+Each query head calculates its similarity with the corresponding key head across the available tokens.
+
+For position 4, the token can attend to tokens at positions 0, 1, 2, 3 and 4.
+
+The attention scores are calculated using scaled dot-product attention:
+
+```math
+Scores = \\frac{QK^T}{\\sqrt{d_k}}
+```
+
+Since each head has 128 dimensions:
+
+```math
+\\frac{1}{\\sqrt{128}} \\approx 0.0884
+```
+
+The scores are scaled before applying softmax.
+
+### 5. Softmax
+
+Softmax converts the attention scores into probabilities that sum to 1.
+
+The process:
+
+1. Calculate the exponential of each score.
+2. Divide each exponential by the sum of all exponentials.
+
+For example:
+
+```text
+Attention probabilities:
+
+[0.000, 0.001, 0.084, 0.840, 0.075]
+```
+
+The higher the probability, the more attention the current token gives to that position.
+
+### 6. Weighted Sum of Values
+
+Each attention probability is multiplied by its corresponding value vector.
+
+```math
+Output = AttentionWeights \\times V
+```
+
+The five value vectors (128 dimensions each) are combined into one weighted representation per query head.
+
+This is where information from different tokens gets mixed.
+
+### 7. Concatenation and Output Projection
+
+The outputs of all 16 query heads are concatenated:
+
+```text
+16 heads × 128 dimensions = 2,048 dimensions
+```
+
+The concatenated representation passes through the output projection (`attn_output`):
+
+```text
+2,048 → 1,024 dimensions
+```
+
+This brings the attention output back to the original residual stream dimension.
+
+### 8. Residual Connection
+
+The attention output is added to the original input residual stream:
+
+```math
+Output = Input + AttentionOutput
+```
+
+This preserves the original token representation while incorporating information gathered from other tokens.
+
+### KV Cache and Autoregressive Generation
+
+During inference, when a new token arrives, previously computed keys and values can be reused through the KV cache.
+
+For example, when position 5 arrives, the engine can reuse the keys and values from positions 0–4 rather than recomputing them.
+
+The new token's query is calculated, and attention is performed over the cached keys and values plus the new token's own key and value.
+
+This avoids repeatedly calculating the same K and V projections during autoregressive generation.
