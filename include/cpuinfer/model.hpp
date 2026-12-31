@@ -13,7 +13,7 @@ enum class RopeType {
   NORM = 1, // adjacent pairs (2j, 2j+1): Llama GGUF
 };
 
-struct ModelConfig {
+struct ModelConfig { // same from model config.json
   int32_t vocab_size = 0;
   int32_t hidden_dim = 0;
   int32_t ffn_dim = 0;
