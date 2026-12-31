@@ -1,213 +1,273 @@
-#ifndef CPUINFER_MODEL_HPP_
-#define CPUINFER_MODEL_HPP_
+#include "cpuinfer/model.hpp"
 
-#include <cstdint>
-#include <vector>
-
-#include "cpuinfer/gguf.hpp"
+#include <algorithm>
+#include <array>
+#include <stdexcept>
+#include <string>
 
 namespace cpuinfer {
 
-// RoPE (Rotary Positional Embedding) mein Query aur Key vectors ke elements
-// ko pairs mein kaise group aur rotate kiya jayega, ye enum define karta hai.
-enum class RopeType {
-  NEOX = 0, // Split-half pairing: (j, j + head_dim/2).
-              // Is format mein vector ke first aur second half ke elements pair bante hain.
-              // Qwen3 aur GPT-NeoX jaise architectures mein use hota hai.
+namespace {
 
-  NORM = 1, // Adjacent pairing: (2j, 2j+1).
-              // Is format mein consecutive elements ek pair banate hain.
-              // Llama GGUF models mein commonly use hota hai.
-};
+// GgufTensorInfo se TensorView construct karta hai.
+// Tensor ka data copy nahi hota. Existing GGUF memory ke address aur
+// metadata ko TensorView mein map kiya jaata hai.
+TensorView ToTensorView(const GgufTensorInfo &info) {
+  TensorView view;
 
-// Model ki architecture aur inference-related configuration store karta hai.
-// Ye configuration GGUF metadata se derive hoti hai aur model execution ke
-// different stages mein dimensions aur operations determine karne ke kaam aati hai.
-struct ModelConfig {
-  int32_t vocab_size = 0; // Model ki vocabulary mein total available tokens ki count.
-                          // Har token ko ek unique token ID assign hoti hai.
+  view.data = info.data; // Tensor ke actual data ka memory address.
+  view.type = info.type; // Tensor ka storage format, jaise F32, F16 ya Q4_0.
+  view.in_dim = info.dimensions[0]; // Tensor ka first dimension.
+  view.out_dim = info.dimensions[1]; // Tensor ka second dimension.
+  view.nbytes = info.nbytes; // Tensor ka total memory size in bytes.
 
-  int32_t hidden_dim = 0; // Hidden representation ka dimension.
-                          // Har token ko Transformer layers ke andar isi size ke vector
-                          // ke through represent aur process kiya jaata hai.
+  return view;
+}
 
-  int32_t ffn_dim = 0; // Feed Forward Network (FFN) ka intermediate dimension.
-                       // FFN processing ke dauraan hidden representation ko temporarily
-                       // larger dimension mein project kiya jaata hai.
+// Matrix tensor ka storage format aur dimensions validate karta hai.
+// Unsupported format ya unexpected shape hone par exception throw hota hai.
+void CheckMatrixShape(const TensorView &view, int64_t expected_in_dim,
+                      int64_t expected_out_dim, const std::string &name) {
 
-  int32_t num_layers = 0; // Model ke andar total Transformer layers/blocks ki count.
+  // Inference engine currently sirf in numerical formats ko support karta hai.
+  // Tensor ka format is list mein nahi mila toh computation safely proceed nahi kar sakti.
+  constexpr std::array supported = {GgmlType::F32,  GgmlType::F16,
+                                    GgmlType::Q4_0, GgmlType::Q8_0,
+                                    GgmlType::Q4_K, GgmlType::Q6_K};
 
-  int32_t num_q_heads = 0; // Multi-Head Attention mein total Query heads ki count.
-                           // Har head independently attention computation perform karta hai.
+  // std::ranges::find supported formats mein current tensor type search karta hai.
+  // Agar type list mein nahi hai, toh unsupported format error throw hota hai.
+  if (std::ranges::find(supported, view.type) == supported.end()) {
+    throw std::runtime_error("Unsupported weight format in " + name);
+  }
 
-  int32_t num_kv_heads = 0; // Key aur Value heads ki total count.
-                            // GQA mein multiple Query heads ek KV head share kar sakte hain.
+  // Actual tensor dimensions ko expected dimensions ke saath compare karta hai.
+  // Mismatch hone par error mein tensor ka actual aur expected shape dono show hote hain.
+  if (view.in_dim != expected_in_dim || view.out_dim != expected_out_dim) {
+    throw std::runtime_error("Tensor shape mismatch for " + name + ": got [" +
+                             std::to_string(view.in_dim) + "," +
+                             std::to_string(view.out_dim) + "], expected [" +
+                             std::to_string(expected_in_dim) + "," +
+                             std::to_string(expected_out_dim) + "]");
+  }
+}
 
-  int32_t head_dim = 0; // Har individual attention head ka vector dimension.
-                       // Example: 1024 hidden dimension aur 8 heads hone par
-                       // head_dim = 1024 / 8 = 128 ho sakta hai.
+// Normalization tensor ko validate karta hai.
+// Norm weights expected dimension ke hone chahiye aur currently F32 format mein hone chahiye.
+void CheckNormVector(const TensorView &view, int64_t expected_dim,
+                     const std::string &name) {
 
-  float rope_theta = 10000.0f; // RoPE ka base frequency parameter.
-                               // Is value se positional rotation ke different
-                               // frequency components calculate kiye jaate hain.
+  // Normalization weights ke liye abhi sirf F32 storage supported hai.
+  if (view.type != GgmlType::F32) {
+    throw std::runtime_error("Norm tensor must be F32: " + name);
+  }
 
-  float rms_norm_eps = 1e-6f; // RMSNorm mein numerical stability maintain karne ke liye
-                             // denominator mein add ki jaane wali small epsilon value.
+  // Norm tensor ek vector hona chahiye.
+  // First dimension expected size aur second dimension 1 honi chahiye.
+  if (view.in_dim != expected_dim || view.out_dim != 1) {
+    throw std::runtime_error("Norm tensor shape mismatch for " + name);
+  }
+}
 
-  RopeType rope_type = RopeType::NEOX; // Model mein use hone wala RoPE pairing convention.
-                                       // Iski actual value model architecture aur GGUF
-                                       // metadata ke according determine hoti hai.
+} // namespace
 
-  bool has_qk_norm = false; // Indicates whether Query aur Key par separate normalization
-                            // apply hoti hai. Qwen3 jaise architectures mein QK-Norm
-                            // configuration available ho sakti hai.
+// GGUF file se complete model configuration aur weights ke references load karta hai.
+// Metadata read karta hai, architecture validate karta hai aur har Transformer
+// layer ke required tensors ko corresponding LayerWeights fields mein map karta hai.
+ModelWeights ModelWeights::LoadFromGguf(const GgufFile &gguf) {
+  ModelWeights weights;
+  auto &cfg = weights.cfg; // ModelWeights ke andar stored configuration ka reference.
 
-  // Total Query dimension calculate karta hai.
-  // Formula: Number of Query heads * Dimension per head.
-  // Example: 16 Query heads * 128 = 2048.
-  int32_t q_dim() const { return num_q_heads * head_dim; }
+  // GGUF metadata se model architecture identify karta hai.
+  // Agar architecture metadata available nahi hai, toh default "llama" assume hota hai.
+  const std::string arch = gguf.GetString("general.architecture", "llama");
 
-  // Total Key/Value dimension calculate karta hai.
-  // Formula: Number of KV heads * Dimension per head.
-  // Example: 8 KV heads * 128 = 1024.
-  int32_t kv_dim() const { return num_kv_heads * head_dim; }
-};
+  // Architecture-specific metadata keys construct karne ke liye helper.
+  // Example: arch = "qwen3" aur suffix = "embedding_length"
+  // Result: "qwen3.embedding_length".
+  auto arch_key = [&](const std::string &suffix) {
+    return arch + "." + suffix;
+  };
 
-// TensorView ek existing tensor ke memory region ko represent karta hai.
-// Ismein tensor ka data copy nahi hota. Ye uske memory address aur metadata
-// ka reference maintain karta hai, jisse inference operations directly
-// mapped model weights access kar sakte hain.
-struct TensorView {
-  const void *data = nullptr; // Tensor ke actual data ka memory address.
-                              // void pointer hone ki wajah se underlying data type
-                              // explicitly specify nahi hota.
-                              // const ensure karta hai ki is reference ke through
-                              // original tensor data modify nahi kiya ja sakta.
+  // Model architecture ke dimensions GGUF metadata se read karta hai.
+  // GetUnsigned metadata value return karta hai, aur missing key par default value use hoti hai.
 
-  GgmlType type = GgmlType::F32; // Tensor ka underlying numerical/storage format.
-                                // Examples: F32, F16, Q4_0.
-                                // Iske basis par tensor data ko correctly interpret
-                                // aur computation ke liye decode kiya jaata hai.
+  cfg.hidden_dim =
+      static_cast<int32_t>(gguf.GetUnsigned(arch_key("embedding_length"), 0));
 
-  int64_t in_dim = 0;  // Matrix/tensor ka input dimension.
-                       // Projection operations mein input vector ka expected size
-                       // represent karta hai.
+  cfg.ffn_dim = static_cast<int32_t>(
+      gguf.GetUnsigned(arch_key("feed_forward_length"), 0));
 
-  int64_t out_dim = 0; // Matrix/tensor ka output dimension.
-                       // Projection operation ke baad resulting vector ka size
-                       // represent karta hai.
+  cfg.num_layers =
+      static_cast<int32_t>(gguf.GetUnsigned(arch_key("block_count"), 0));
 
-  size_t nbytes = 0; // Tensor ke underlying memory region ka total size in bytes.
-                     // Example: 1024 F32 elements = 1024 * 4 = 4096 bytes.
+  cfg.num_q_heads = static_cast<int32_t>(
+      gguf.GetUnsigned(arch_key("attention.head_count"), 0));
 
-  // Tensor data ko const float pointer ke form mein expose karta hai.
-  // Ye sirf pointer cast karta hai, underlying data ko F32 mein convert nahi karta.
-  // Isliye ise tabhi use karna chahiye jab tensor ka actual storage format F32 ho.
-  const float *f32() const { return static_cast<const float *>(data); }
-};
+  // Agar KV heads ki metadata missing hai, toh Query heads ki count use hoti hai.
+  // Ye Multi-Head Attention (MHA) configuration ke liye useful default hai.
+  // GQA architectures mein actual KV head count separately specified hoti hai.
+  cfg.num_kv_heads = static_cast<int32_t>(
+      gguf.GetUnsigned(arch_key("attention.head_count_kv"), cfg.num_q_heads));
 
-// Ek Transformer layer ke learnable weights aur normalization parameters
-// ke references ko group karta hai.
-//
-// Har Transformer layer ke apne independent weights hote hain.
-// Ye structure attention aur Feed Forward Network dono ke required
-// tensors ko ek common interface ke through access karne deta hai.
-struct LayerWeights {
-  TensorView attn_norm; // Attention sublayer se pehle apply hone wale RMSNorm ke weights.
-                        // Input hidden representation ko normalize karne ke liye use hota hai.
-                        // Shape: [hidden_dim]
+  // Head dimension read karta hai.
+  // Agar metadata available nahi hai, toh hidden_dim / num_q_heads se calculate hota hai.
+  cfg.head_dim = static_cast<int32_t>(gguf.GetUnsigned(
+      arch_key("attention.key_length"),
+      cfg.num_q_heads > 0 ? cfg.hidden_dim / cfg.num_q_heads : 0));
 
-  TensorView w_q; // Query projection matrix.
-                  // Hidden representation ko Query vectors mein transform karta hai.
-                  // Shape: [q_dim, hidden_dim]
+  // RoPE ke dimensions read karta hai.
+  // Default full head dimension hai, yani poore attention head par RoPE apply hoga.
+  const int32_t rope_dims = static_cast<int32_t>(
+      gguf.GetUnsigned(arch_key("rope.dimension_count"), cfg.head_dim));
 
-  TensorView w_k; // Key projection matrix.
-                  // Hidden representation ko Key vectors mein transform karta hai.
-                  // Shape: [kv_dim, hidden_dim]
+  // RoPE ki base frequency aur RMSNorm ka epsilon metadata se read karta hai.
+  cfg.rope_theta = gguf.GetFloat(arch_key("rope.freq_base"), 10000.0f);
 
-  TensorView w_v; // Value projection matrix.
-                  // Hidden representation ko Value vectors mein transform karta hai.
-                  // Shape: [kv_dim, hidden_dim]
+  cfg.rms_norm_eps =
+      gguf.GetFloat(arch_key("attention.layer_norm_rms_epsilon"), 1e-6f);
 
-  TensorView w_o; // Attention output projection matrix.
-                  // Multiple attention heads ke concatenated output ko
-                  // original hidden dimension mein project karta hai.
-                  // Shape: [hidden_dim, q_dim]
+  // Basic architecture validation.
+  // Dimensions aur head counts positive hone chahiye.
+  // Head dimension even hona chahiye, kyunki RoPE elements ko pairs mein rotate karta hai.
+  // Query heads ki count KV heads se divisible honi chahiye, jo supported GQA grouping
+  // ke liye required hai.
+  if (cfg.hidden_dim <= 0 || cfg.ffn_dim <= 0 || cfg.num_layers <= 0 ||
+      cfg.num_q_heads <= 0 || cfg.num_kv_heads <= 0 || cfg.head_dim <= 0 ||
+      (cfg.head_dim % 2 != 0) || (cfg.num_q_heads % cfg.num_kv_heads != 0)) {
+    throw std::runtime_error("Invalid model hyperparameters in GGUF");
+  }
 
-  TensorView q_norm; // Query heads ke liye optional normalization weights.
-                     // QK-Norm enabled architectures mein har Query head ke
-                     // representation ko normalize karne ke liye use hota hai.
-                     // Shape: [head_dim]
+  // Current implementation sirf full-dimensional RoPE support karti hai.
+  // Partial RoPE mein head dimension ka sirf ek portion rotate hota hai,
+  // jiska support abhi implement nahi hua hai.
+  if (rope_dims != cfg.head_dim) {
+    throw std::runtime_error(
+        "Partial RoPE (rope_dims != head_dim) is not yet supported");
+  }
 
-  TensorView k_norm; // Key heads ke liye optional normalization weights.
-                     // QK-Norm enabled architectures mein Key representations
-                     // ko normalize karne ke liye use hota hai.
-                     // Shape: [head_dim]
+  // Attention projection biases currently supported nahi hain.
+  // Q bias tensor milne par model loading reject hoti hai.
+  // Qwen2 jaise architectures mein attention biases present ho sakte hain.
+  if (gguf.FindTensor("blk.0.attn_q.bias")) {
+    throw std::runtime_error(
+        "Models with Q/K/V attention biases (e.g. Qwen2) are not yet "
+        "supported");
+  }
 
-  TensorView ffn_norm; // Feed Forward Network se pehle apply hone wale RMSNorm weights.
-                       // Attention sublayer ke baad FFN processing se pehle
-                       // hidden representation ko normalize karta hai.
-                       // Shape: [hidden_dim]
+  // Architecture ke basis par RoPE pairing convention select karta hai.
+  // Qwen3 ke liye split-half NEOX pairing, baaki supported architecture ke liye NORM.
+  cfg.rope_type = (arch == "qwen3") ? RopeType::NEOX : RopeType::NORM;
 
-  TensorView w_gate; // SwiGLU Feed Forward Network ka gate projection matrix.
-                     // Input representation ko gating branch mein project karta hai.
-                     // Is branch ka output activation ke baad up projection ke
-                     // output ke saath element-wise combine hota hai.
-                     // Shape: [ffn_dim, hidden_dim]
+  // Token embedding matrix locate karke TensorView mein map karta hai.
+  // Ye matrix token IDs ko hidden-dimensional vectors mein convert karti hai.
+  weights.token_embd = ToTensorView(gguf.RequireTensor("token_embd.weight"));
 
-  TensorView w_up; // SwiGLU Feed Forward Network ka up projection matrix.
-                   // Input hidden representation ko larger intermediate dimension
-                   // mein project karta hai.
-                   // Shape: [ffn_dim, hidden_dim]
+  // Embedding matrix ke output dimension se vocabulary size derive karta hai.
+  cfg.vocab_size = static_cast<int32_t>(weights.token_embd.out_dim);
 
-  TensorView w_down; // FFN ka down projection matrix.
-                     // Intermediate representation ko original hidden dimension
-                     // mein project karta hai.
-                     // Shape: [hidden_dim, ffn_dim]
-};
+  // Vocabulary size valid aur positive honi chahiye.
+  if (cfg.vocab_size <= 0) {
+    throw std::runtime_error("Invalid vocab size in token_embd.weight");
+  }
 
-// Complete model ki configuration aur tensor references ko represent karta hai.
-// Is structure mein embeddings, final normalization, language model head
-// aur individual Transformer layers ke weights grouped hote hain.
-struct ModelWeights {
-  ModelConfig cfg; // Model ki architecture-related configuration.
-                   // Ismein vocabulary size, hidden dimension, attention heads,
-                   // layer count aur RoPE parameters included hain.
+  // Embedding matrix ka expected shape validate karta hai.
+  // Input dimension = hidden_dim, output dimension = vocab_size.
+  CheckMatrixShape(weights.token_embd, cfg.hidden_dim, cfg.vocab_size,
+                   "token_embd.weight");
 
-  TensorView token_embd; // Token embedding matrix.
-                         // Input token IDs ko corresponding hidden-dimensional
-                         // embedding vectors mein map karta hai.
-                         // Shape: [vocab_size, hidden_dim]
+  // Final output normalization tensor load aur validate karta hai.
+  // Ye final hidden representation ko normalize karne ke liye use hota hai.
+  weights.output_norm = ToTensorView(gguf.RequireTensor("output_norm.weight"));
+  CheckNormVector(weights.output_norm, cfg.hidden_dim, "output_norm.weight");
 
-  TensorView output_norm; // Final Transformer layer ke output par apply hone wale
-                          // RMSNorm ke learnable weights.
-                          // Normalized hidden representation ko LM head tak
-                          // pass karne se pehle use hota hai.
-                          // Shape: [hidden_dim]
+  // Language Model Head ka output projection tensor locate karta hai.
+  // Ye final hidden representation ko vocabulary-sized logits mein project karta hai.
+  if (const auto output_tensor = gguf.FindTensor("output.weight")) {
+    weights.lm_head = ToTensorView(*output_tensor);
 
-  TensorView lm_head; // Language Model Head projection matrix.
-                      // Final hidden representation ko vocabulary-sized logits
-                      // mein project karta hai, jinke basis par next-token
-                      // prediction perform hoti hai.
-                      // Shape: [vocab_size, hidden_dim]
-                      // Weight tying enabled hone par ye token_embd ke same
-                      // underlying tensor ko reference kar sakta hai.
+    // LM head ka expected matrix shape validate karta hai.
+    CheckMatrixShape(weights.lm_head, cfg.hidden_dim, cfg.vocab_size,
+                     "output.weight");
+  } else {
+    // Agar separate output.weight available nahi hai, toh token embedding matrix
+    // ko LM head ke roop mein reuse karta hai. Is arrangement ko weight tying kehte hain.
+    weights.lm_head = weights.token_embd;
+  }
 
-  std::vector<LayerWeights> layers; // Model ki saari Transformer layers ke weights.
-                                    // Har vector element ek layer ke attention aur
-                                    // FFN weights ko represent karta hai.
-                                    // Example: num_layers = 28 hone par vector
-                                    // mein 28 LayerWeights objects honge.
+  // First Transformer layer mein QK-Norm tensors ki presence check karta hai.
+  // Agar Query normalization tensor present hai, toh model QK-Norm enabled maana jaata hai.
+  cfg.has_qk_norm = gguf.FindTensor("blk.0.attn_q_norm.weight").has_value();
 
-  // Existing GGUF file se model configuration aur tensor references construct karta hai.
-  // Input: gguf, an already opened and parsed GGUF file.
-  // Output: ModelWeights containing the model configuration and mapped tensor references.
-  //
-  // TensorView ke through existing tensor memory ko reference kiya jaata hai,
-  // isliye complete weight data ko dobara allocate ya copy karna necessary nahi hai.
-  static ModelWeights LoadFromGguf(const GgufFile &gguf);
-};
+  // Model ki total Transformer layers ke liye storage allocate karta hai.
+  // Har index corresponding Transformer block ke weights represent karega.
+  weights.layers.resize(static_cast<size_t>(cfg.num_layers));
+
+  // Har Transformer layer ke tensors ko sequentially locate aur validate karta hai.
+  for (int32_t layer_idx = 0; layer_idx < cfg.num_layers; ++layer_idx) {
+
+    // Current layer ke tensor names ka common prefix construct karta hai.
+    // Example: layer_idx = 0 => "blk.0."
+    const std::string prefix = "blk." + std::to_string(layer_idx) + ".";
+    auto &layer = weights.layers[static_cast<size_t>(layer_idx)];
+
+    // Matrix tensors load karne ke liye local helper function.
+    // Suffix se complete tensor name construct hota hai, GGUF se tensor locate hota hai
+    // aur expected input/output dimensions validate kiye jaate hain.
+    auto matrix = [&](const char *suffix, int64_t in, int64_t out) {
+      const std::string name = prefix + suffix;
+      const TensorView view = ToTensorView(gguf.RequireTensor(name));
+
+      // Tensor ka storage format aur matrix dimensions validate karta hai.
+      CheckMatrixShape(view, in, out, name);
+      return view;
+    };
+
+    // Normalization vectors load karne ke liye helper function.
+    // Ye tensor locate karta hai aur expected vector dimension validate karta hai.
+    auto norm = [&](const char *suffix, int64_t dim) {
+      const std::string name = prefix + suffix;
+      const TensorView view = ToTensorView(gguf.RequireTensor(name));
+
+      // Norm tensor ka F32 format aur expected shape validate karta hai.
+      CheckNormVector(view, dim, name);
+      return view;
+    };
+
+    // Attention sublayer ke normalization weights load karta hai.
+    layer.attn_norm = norm("attn_norm.weight", cfg.hidden_dim);
+
+    // Query, Key aur Value projection matrices load karta hai.
+    // Ye hidden representation se attention ke Q, K aur V vectors generate karte hain.
+    layer.w_q = matrix("attn_q.weight", cfg.hidden_dim, cfg.q_dim());
+    layer.w_k = matrix("attn_k.weight", cfg.hidden_dim, cfg.kv_dim());
+    layer.w_v = matrix("attn_v.weight", cfg.hidden_dim, cfg.kv_dim());
+
+    // Attention output projection matrix load karta hai.
+    // Concatenated attention heads ko original hidden dimension mein project karta hai.
+    layer.w_o = matrix("attn_output.weight", cfg.q_dim(), cfg.hidden_dim);
+
+    // QK-Norm enabled hone par Query aur Key normalization weights bhi load karta hai.
+    // Ye tensors individual attention heads ke dimensions ke according validate hote hain.
+    if (cfg.has_qk_norm) {
+      layer.q_norm = norm("attn_q_norm.weight", cfg.head_dim);
+      layer.k_norm = norm("attn_k_norm.weight", cfg.head_dim);
+    }
+
+    // FFN sublayer ke normalization weights load karta hai.
+    layer.ffn_norm = norm("ffn_norm.weight", cfg.hidden_dim);
+
+    // SwiGLU FFN ke three projection matrices load karta hai.
+    // Gate aur Up projections hidden_dim se ffn_dim mein transform karte hain.
+    // Down projection intermediate representation ko hidden_dim mein project karta hai.
+    layer.w_gate = matrix("ffn_gate.weight", cfg.hidden_dim, cfg.ffn_dim);
+    layer.w_up = matrix("ffn_up.weight", cfg.hidden_dim, cfg.ffn_dim);
+    layer.w_down = matrix("ffn_down.weight", cfg.ffn_dim, cfg.hidden_dim);
+  }
+
+  // Saare metadata, tensor references aur layer weights successfully load
+  // aur validate hone ke baad complete ModelWeights object return karta hai.
+  return weights;
+}
 
 } // namespace cpuinfer
-
-#endif // CPUINFER_MODEL_HPP_
